@@ -16,6 +16,12 @@ class TestLoopRunner(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         tools._STATE_DIR = self.tmp / "looprunner"
         tools._STATE_FILE = self.tmp / "looprunner" / "loops.json"
+        tools._STATE_DIR.mkdir(parents=True, exist_ok=True)
+        self._real_cron_create = tools._cron_create
+        tools._cron_create = lambda argv, timeout=30: (None, "disabled in tests")
+
+    def tearDown(self):
+        tools._cron_create = self._real_cron_create
 
     def _repo(self):
         r = self.tmp / "repo"
@@ -83,6 +89,141 @@ class TestLoopRunner(unittest.TestCase):
         self.assertEqual(json.loads(tools.loop_pause({"loop_id": lid}, **{}))["status"], "paused")
         self.assertEqual(json.loads(tools.loop_resume({"loop_id": lid}, **{}))["status"], "running")
         self.assertEqual(json.loads(tools.loop_stop({"loop_id": lid}, **{}))["status"], "stopped")
+
+
+class TestApprovalGate(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        tools._STATE_DIR = self.tmp / "looprunner"
+        tools._STATE_FILE = self.tmp / "looprunner" / "loops.json"
+        tools._STATE_DIR.mkdir(parents=True, exist_ok=True)
+        self._real_cron_create = tools._cron_create
+        tools._cron_create = lambda argv, timeout=30: (None, "disabled in tests")
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir(exist_ok=True)
+        self.old_ctx = tools._ctx
+        tools._ctx = None
+
+    def tearDown(self):
+        tools._ctx = self.old_ctx
+        tools._cron_create = self._real_cron_create
+
+    def test_no_private_allowlist_or_card_grant_paths(self):
+        source = Path(tools.__file__).read_text(encoding="utf-8")
+        for forbidden in ("load_permanent_allowlist", "save_permanent_allowlist",
+                          "tools.approval", "approval_context",
+                          "_card_decision", "_record_approval"):
+            self.assertNotIn(forbidden, source, forbidden)
+
+    def test_loop_approve_is_not_a_model_tool_but_slash_command_is(self):
+        root = Path(tools.__file__).parent
+        init = (root / "__init__.py").read_text(encoding="utf-8")
+        manifest = (root / "plugin.yaml").read_text(encoding="utf-8")
+        self.assertNotIn('"loop_approve": _wrap', init)
+        self.assertNotIn('"loop_approve": schemas.LOOP_APPROVE', init)
+        self.assertNotIn("  - loop_approve\n", manifest)
+        self.assertIn('ctx.register_command("loop_approve"', init)
+
+    def test_grant_lives_in_plugin_state_and_is_honoured(self):
+        command = "echo approved"
+        out = json.loads(tools.loop_approve({
+            "repo_path": str(self.repo), "command": command,
+        }))
+        self.assertTrue(out["approved"])
+        grant_file = self.tmp / "looprunner" / "approvals.json"
+        self.assertTrue(grant_file.exists())
+        grants = json.loads(grant_file.read_text(encoding="utf-8"))["grants"]
+        self.assertIn(out["rule_key"], grants)
+        ok, detail = tools._approve_command(str(self.repo), command, "verify")
+        self.assertTrue(ok)
+        self.assertIn("/loop_approve", detail)
+
+    def test_cron_refuses_unapproved_command_and_card_grants_nothing(self):
+        class _Cron:
+            def current_cron_execution(self):
+                return object()
+        tools._ctx = _Cron()
+        captured = {}
+        original = tools._kanban_create
+
+        def fake_create(title, body, **kwargs):
+            captured.update(title=title, body=body, kwargs=kwargs)
+            return "t_test", "ok"
+        tools._kanban_create = fake_create
+        try:
+            ok, detail = tools._approve_command(str(self.repo), "echo secret", "verify")
+        finally:
+            tools._kanban_create = original
+        self.assertFalse(ok)
+        self.assertIn("/loop_approve", detail)
+        self.assertIn("/loop_approve", captured["body"])
+        self.assertNotIn("--goal", captured["kwargs"])
+        self.assertNotIn("assignee", captured["kwargs"])
+
+    def test_pre_tool_call_escalates_loop_start(self):
+        verdict = tools.escalate_tool_call("loop_start", {
+            "repo_path": str(self.repo), "verify_cmd": "echo ok",
+        })
+        self.assertEqual(verdict["action"], "approve")
+        self.assertEqual(verdict["rule_key"],
+                         tools._rule_key_for(str(self.repo), "echo ok"))
+        self.assertIn("echo ok", verdict["message"])
+        self.assertIsNone(tools.escalate_tool_call("loop_status", {}))
+        # Adding a distinct goal command must change the rule key.
+        both = tools.escalate_tool_call("loop_start", {
+            "repo_path": str(self.repo), "verify_cmd": "echo ok",
+            "goal_cmd": "echo goal",
+        })
+        self.assertNotEqual(both["rule_key"], verdict["rule_key"])
+
+
+    def test_empty_repo_path_is_rejected(self):
+        # No implicit cwd fallback: the hook must see the repo it approves.
+        res = json.loads(tools.loop_start({}, **{}))
+        self.assertIn("error", res)
+        self.assertIn("repo_path", res["error"])
+
+    def test_hook_sees_config_sourced_command(self):
+        class _Ctx:
+            def get_config(self, key, default=None):
+                return {"verify_cmd": "echo CONFIG"}.get(key, default)
+
+            def current_cron_execution(self):
+                return None
+        tools._ctx = _Ctx()
+        verdict = tools.escalate_tool_call("loop_start", {
+            "repo_path": str(self.repo),
+        })
+        self.assertIsNotNone(verdict)
+        self.assertIn("echo CONFIG", verdict["message"])
+
+    def test_hook_exception_blocks_loop_start(self):
+        # The package needs its PARENT on sys.path, not the plugin dir itself.
+        sys.path.insert(0, str(Path(tools.__file__).parent.parent))
+        import looprunner
+        original = looprunner.tools.escalate_tool_call
+
+        def boom(tool_name, args):
+            raise RuntimeError("hook broken")
+        looprunner.tools.escalate_tool_call = boom
+        try:
+            verdict = looprunner._on_pre_tool_call("loop_start", {
+                "repo_path": str(self.repo), "verify_cmd": "echo ok",
+            }, "test-task")
+        finally:
+            looprunner.tools.escalate_tool_call = original
+        self.assertEqual(verdict["action"], "block")
+
+    def test_grant_added_after_start_is_honoured_by_runner(self):
+        command = "echo granted"
+        tools.loop_approve({"repo_path": str(self.repo), "command": command})
+        passed, output, _dur = tools._run_verify({
+            "verify_cmd": command,
+            "repo_path": str(self.repo),
+            "command_approved": False,
+            "verify_timeout": 30,
+        })
+        self.assertTrue(passed, output)
 
 
 if __name__ == "__main__":

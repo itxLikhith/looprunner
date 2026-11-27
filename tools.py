@@ -182,6 +182,56 @@ def _save_state(state):
         return str(e)
 
 
+def _in_cron():
+    """True when this code runs inside a scheduled Hermes cron execution.
+
+    Uses the public ``ctx.current_cron_execution()`` seam. The model cannot
+    forge it: the scheduler binds a ContextVar that tool subprocesses do not
+    share, so an agent turn claiming to be interactive cannot clear it.
+    """
+    if _ctx is None:
+        return False
+    try:
+        return _ctx.current_cron_execution() is not None
+    except Exception:
+        return False
+
+
+def _grants_path():
+    """The plugin's OWN approval store -- never Hermes' command_allowlist."""
+    _dir, _ = _paths()
+    return _dir / "approvals.json"
+
+
+def _load_grants():
+    path = _grants_path()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    grants = raw.get("grants")
+    return grants if isinstance(grants, dict) else {}
+
+
+def _save_grants(grants):
+    path = _grants_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"version": 1, "grants": grants}, indent=2), encoding="utf-8")
+        tmp.replace(path)
+        return True
+    except Exception as e:
+        return str(e)
+
+
+def _has_grant(key):
+    """Only the user-typed /loop_approve command writes entries here."""
+    return bool(_load_grants().get(key))
+
+
 def _now():
     return datetime.now(timezone.utc).isoformat()
 
@@ -547,24 +597,13 @@ def _cron_allowed():
 
 
 def _cron_tick_can_verify():
-    """Whether a cron tick may run a verify command at all.
-
-    A cron tick has no human to approve anything. If the loop's command was
-    approved interactively (recorded at loop_start) the tick may run it --
-    that is the whole point of approving once per (repo, command). If it was
-    not, the tick must refuse immediately rather than block for the timeout:
-    ``approvals.cron_mode`` defaults to ``deny`` and the gate fails closed
-    anyway, so waiting only delays the same refusal.
-    """
-    surface, mode = _surface_approval_mode()
-    if surface != "cron":
+    """A cron tick may only run a command approved before the loop started."""
+    if not _in_cron():
         return True, "not a cron run"
-    if mode == "approve":
-        return True, "approvals.cron_mode is 'approve'"
     return False, (
-        "cron run with approvals.cron_mode='deny': refusing to run an "
-        "unapproved command. Start the loop from an interactive session so the "
-        "command can be approved once, or set approvals.cron_mode: approve."
+        "cron run: the command has no standing approval. Type "
+        "/loop_approve <repo> <command> in an interactive Hermes chat, then "
+        "start a new loop."
     )
 
 
@@ -606,6 +645,10 @@ def _cron_action(cron_id, action):
 
 def loop_start(args, **kwargs):
     raw_path = (args.get("repo_path") or "").strip()
+    if not raw_path:
+        # An omitted path used to fall back to cwd inside the handler, where
+        # the pre_tool_call hook could not see the command it was approving.
+        return _err("repo_path is required; name the project or pass its path")
     repo_path, path_err = _resolve_repo(raw_path)
     if path_err:
         return _err(
@@ -834,38 +877,25 @@ def _rule_key_for(repo_path, command):
 
 
 def _approve_instruction(repo_path, command, purpose, surface=None):
-    """Human-readable instructions for approving a loop command out of band.
-
-    The loop cannot always reach a human (cron, headless, no connected
-    platform), so the refusal has to carry the exact steps to approve. Two
-    routes, both of which persist to ``command_allowlist`` and survive
-    restarts:
-
-    1. ``hermes approvals test -- <command>`` to see the current verdict.
-    2. Adding the rule to ``command_allowlist`` in config.yaml, or running the
-       loop from an interactive session and answering the prompt with ``always``.
-    """
+    """Exact, human-only steps for granting a standing approval."""
     key = _rule_key_for(repo_path, command)
     lines = [
         "How to approve this command:",
         "",
-        "1. Check the current verdict (never executes anything):",
-        "     hermes approvals test -- %s" % command,
+        "1. In an INTERACTIVE Hermes chat, type this exact command:",
+        "     /loop_approve %s %s" % (repo_path, command),
+        "   That stores a standing grant in the plugin's own approval store,",
+        "   scoped to this repository and this command. The next tick picks",
+        "   it up. A model cannot call this for you -- it is user-typed only.",
         "",
-        "2. Then either:",
-        "   a. Run loop_start from an INTERACTIVE session and answer the",
-        "      approval prompt with [a]lways. The approval is remembered per",
-        "      (repository, command), so cron ticks then run it unattended.",
-        "   b. Or add this entry to command_allowlist in config.yaml:",
-        "     command_allowlist:",
-        "       - %s" % key,
+        "2. Or run loop_start from an interactive session and answer the",
+        "   approval prompt with [a]lways.",
         "",
     ]
     if surface:
         lines += [
-            "   c. Or, to allow unattended %s runs generally (broader):" % surface,
-            "     approvals:",
-            "       %s_mode: approve" % surface,
+            "No human can answer in a %s run, so option 1 is the only route" % surface,
+            "for an unattended loop. Nothing has been approved yet.",
             "",
         ]
     lines += [
@@ -906,9 +936,16 @@ def escalate_loop_command(tool_name, args):
     for loop in (state.get("loops") or {}).values():
         if loop.get("status") not in ("running", "paused"):
             continue
-        for purpose, key in (("verify", "verify_cmd"), ("goal", "goal_cmd")):
+        for purpose, key, flag in (
+            ("verify", "verify_cmd", "command_approved"),
+            ("goal", "goal_cmd", "goal_cmd_approved"),
+        ):
             recorded = (loop.get(key) or "").strip()
             if not recorded:
+                continue
+            # Already approved (standing grant or interactive prompt): no new
+            # prompt, and no cron deadlock on a command the user cleared.
+            if loop.get(flag) or _has_grant(_rule_key_for(loop["repo_path"], recorded)):
                 continue
             # Match the command the loop will actually run: the recorded
             # command, or that command with sharding flags appended.
@@ -937,93 +974,92 @@ def escalate_loop_command(tool_name, args):
     return None
 
 
-def _surface_approval_mode():
-    """Return ``(surface, mode)`` for the current process, or ``(None, None)``.
+def escalate_tool_call(tool_name, args):
+    """pre_tool_call escalation for a call that supplies loop commands.
 
-    Hermes already decides what to do when no human can answer a prompt:
-    ``approvals.cron_mode`` / ``single_query_mode`` / ``unattended_mode``
-    (all default ``deny``). A loop that shells out from one of those surfaces
-    must not sit through the full approval timeout -- nobody is there, and the
-    gate fails closed anyway. Reading the mode lets us refuse immediately with
-    a useful message instead of hanging.
+    Hermes resolves the returned ``approve`` directive BEFORE dispatching the
+    tool: it prompts, applies the surface's approval mode, fails closed when
+    nobody can answer, and persists an ``[a]lways`` answer under ``rule_key``.
+    The plugin implements no prompt and reads no core allowlist -- it only
+    names the exact repository and commands the human is being asked to allow.
 
-    Returns ``(None, None)`` when the surface cannot be determined, in which
-    case the caller falls through to the normal gate.
+    Covers ``loop_start`` (including config-sourced and auto-detected
+    commands) and any other tool call that sets ``verify_cmd`` / ``goal_cmd``.
     """
-    try:
-        from tools import approval_context as ac
-    except Exception:
-        return None, None
-    try:
-        if ac._is_cron_approval_context():
-            return "cron", ac._get_cron_approval_mode()
-        if ac._is_single_query_approval_context():
-            return "single_query", ac._get_single_query_approval_mode()
-        if ac._is_unattended_platform_approval_context():
-            return "unattended", ac._get_unattended_approval_mode()
-    except Exception:
-        return None, None
-    return None, None
+    args = args or {}
+    explicit = any(str(args.get(f) or "").strip() for f in ("verify_cmd", "goal_cmd"))
+    if tool_name != "loop_start" and not explicit:
+        return None
+    # The handler's config is injected by the registration wrapper AFTER the
+    # hook runs, so read the same settings from ctx here. Without this the
+    # human is prompted for a different command than the one that executes.
+    cfg = dict(_plugin_settings()) if _ctx is not None else {}
+    if isinstance(args.get("config"), dict):
+        cfg.update(args["config"])
+    repo_arg = (args.get("repo_path") or "").strip()
+    pairs = []
+    for purpose, field in (("verify", "verify_cmd"), ("goal", "goal_cmd")):
+        cmd = (args.get(field) or cfg.get(field) or "").strip()
+        if not cmd and purpose == "verify" and tool_name == "loop_start" and repo_arg:
+            resolved, err = _resolve_repo(repo_arg)
+            if not err and resolved:
+                detected = _detect_verify(resolved)
+                if detected and detected[0].get("cmd"):
+                    cmd = detected[0]["cmd"]
+        if cmd:
+            pairs.append((purpose, cmd))
+    if not pairs:
+        return None
+    resolved, err = _resolve_repo(repo_arg) if repo_arg else (None, "no repo")
+    repo = resolved or repo_arg or "unknown repository"
+    # One key over the WHOLE command set: a later loop_start adding a new
+    # goal_cmd must prompt again rather than ride on the verify key.
+    combined = "\n".join(cmd for _, cmd in pairs)
+    key = "looprunner:%s:%s" % (
+        hashlib.sha256(os.path.abspath(repo).encode("utf-8")).hexdigest()[:16],
+        hashlib.sha256(combined.encode("utf-8")).hexdigest()[:16],
+    )
+    lines = ["LoopRunner wants to run these commands in %s:" % repo]
+    lines += ["  %s: %s" % (purpose, cmd) for purpose, cmd in pairs]
+    shard_total = int(args.get("shard_total") or cfg.get("shard_total") or 1)
+    if shard_total > 1 and pairs:
+        flagged = _shard_flags(pairs[0][1],
+                               int(args.get("shard_index") or cfg.get("shard_index") or 1),
+                               shard_total)
+        if flagged != pairs[0][1]:
+            lines.append("  Sharded run actually executes: %s" % flagged)
+    lines += [
+        "",
+        "They run on every loop tick, including unattended cron runs.",
+        "Approve to allow them for this repository and these exact commands.",
+    ]
+    return {"action": "approve", "message": "\n".join(lines), "rule_key": key}
 
 
 def _approve_command(repo_path, command, purpose):
-    """Ask the human to approve a verify/goal command once per (repo, command).
+    """Gate a loop command without any private Hermes API or model-callable grant.
 
-    Returns ``(approved, detail)``. Uses Hermes's own approval gate
-    (``tools.approval.request_tool_approval``) so the LLM cannot skip it: the
-    same session/permanent allowlist, CLI prompt and gateway pending flow as
-    Tier-2 dangerous shell patterns, and it fails CLOSED when no human is
-    present (cron, headless).
+    Two approval sources exist, neither forgeable by the model:
 
-    A command that came from a tool argument is never trusted implicitly, and
-    auto-detection is only a *suggestion* until the user approves it.
+    1. A standing grant written by the human-typed ``/loop_approve`` command,
+       stored in the plugin's own approval store.
+    2. The ``pre_tool_call`` hook, which escalates ``loop_start`` with this
+       rule key. Hermes prompts before dispatching the handler, applies the
+       surface mode and fails closed with no human. Reaching this handler on
+       an interactive surface therefore means the human gate already passed.
 
-    Imported lazily and defensively: the catalog validator flags
-    ``tools.approval`` as a private surface (only specific names are public),
-    so a failure here must degrade to "refuse", never to "allow".
+    A cron execution has nobody to answer, so only source (1) counts there.
+    The card dispatched on refusal is a plain notification: comments on it
+    grant nothing.
     """
     if not command:
         return False, "no command"
 
-    # Already approved? The allowlist is the whole point of approving once per
-    # (repo, command) -- check it BEFORE the surface gate, so a command the
-    # operator approved out of band runs unattended as intended.
     key = _rule_key_for(repo_path, command)
-    try:
-        from tools.approval import load_permanent_allowlist
-        if key in set(load_permanent_allowlist()):
-            return True, "already approved (command_allowlist)"
-    except Exception:
-        pass
+    if _has_grant(key):
+        return True, "already approved via /loop_approve (plugin approval store)"
 
-    # A card may have been answered since the last tick. Check it before
-    # refusing, so the loop unblocks on the next run rather than the one after.
-    try:
-        state = _load_state()
-        for cand in (state.get("loops") or {}).values():
-            if cand.get("approval_card_id") and (cand.get("approval_card_for") or "") == command:
-                decision = _card_decision(cand["approval_card_id"])
-                if decision == "approve":
-                    ok, detail = _record_approval(repo_path, command)
-                    if ok:
-                        cand["command_approved"] = True
-                        cand["approval_card_id"] = None
-                        _save_state(state)
-                        return True, "approved via card %s" % cand.get("approval_card_id")
-                elif decision == "deny":
-                    return False, (
-                        "command explicitly denied on approval card %s; refusing. "
-                        "Approve it with loop_approve to re-enable."
-                        % cand["approval_card_id"])
-    except Exception:
-        pass
-
-    # No human can answer on these surfaces, and Hermes's own policy for them
-    # is deny-by-default. Refuse now rather than blocking for the full timeout
-    # and failing closed anyway -- but say exactly how to approve it, and
-    # dispatch a card so there is somewhere to answer it.
-    surface, mode = _surface_approval_mode()
-    if surface and mode == "deny":
+    if _in_cron():
         card_id = None
         try:
             state = _load_state()
@@ -1033,68 +1069,32 @@ def _approve_command(repo_path, command, purpose):
                         and (cand.get("verify_cmd") or "").strip() == command):
                     loop = cand
                     break
-            if loop and not loop.get("approval_card_id"):
-                card_id, _raw = _create_approval_card(loop, command, purpose, surface)
-                if card_id:
+            if loop is None:
+                # A cron loop_start can refuse before any loop is persisted.
+                # Still notify: the human needs a place to see the command.
+                loop = {"id": "(not started)", "repo_path": repo_path}
+            if not loop.get("approval_card_id"):
+                card_id, _raw = _create_approval_card(loop, command, purpose, "cron")
+                if card_id and loop.get("id") != "(not started)":
                     loop["approval_card_id"] = card_id
                     loop["approval_card_for"] = command
                     _save_state(state)
         except Exception:
             card_id = None
         detail = (
-            "no human can answer an approval in a %s run and "
-            "approvals.%s_mode is 'deny'; refusing.\n\n%s"
-            % (surface, surface,
-               _approve_instruction(repo_path, command, purpose, surface))
+            "no human can answer an approval in a cron run; refusing. "
+            "This command has not been approved.\n\n%s"
+            % _approve_instruction(repo_path, command, purpose, "cron")
         )
         if card_id:
-            detail += ("\n\nAn approval card was dispatched: %s "
-                       "(comment \"approve\" or \"deny\")." % card_id)
+            detail += ("\n\nA notification card was dispatched: %s "
+                       "(comments on it do not grant approval)." % card_id)
         return False, detail
 
-    # Preferred path: hand the decision to Hermes's own gate via the public
-    # pre_tool_call hook surface (the same mechanism a user-defined dangerous
-    # pattern uses). That keeps the prompt, allowlist and /approve flow in
-    # Hermes, and avoids touching private core APIs.
-    try:
-        verdict = escalate_loop_command("terminal", {"command": command})
-        if verdict and verdict.get("action") == "approve":
-            # The hook escalated; Hermes will prompt. Record that the command
-            # is pending rather than approved -- loop_tick still refuses it
-            # until an interactive approval lands.
-            return False, (
-                "command escalated to Hermes's approval gate; approve it "
-                "interactively to start the loop"
-            )
-    except Exception:
-        pass
-
-    # Fallback when the hook surface is unavailable (older Hermes, or a host
-    # that does not render plugin approval prompts). Uses the private
-    # tools.approval seam, which the catalog validator flags; it is imported
-    # lazily and any failure degrades to "refuse", never to "allow".
-    rule_key = "looprunner:%s:%s" % (
-        hashlib.sha256(os.path.abspath(repo_path).encode("utf-8")).hexdigest()[:16],
-        hashlib.sha256(command.encode("utf-8")).hexdigest()[:16],
-    )
-    reason = ("LoopRunner wants to run this %s command in %s:\n\n    %s\n\n"
-              "It runs on every loop tick, including unattended cron runs. "
-              "Approve once to allow it for this repository, or deny to refuse."
-              % (purpose, repo_path, command))
-    try:
-        from tools.approval import request_tool_approval
-    except Exception as e:
-        return False, "approval gate unavailable (%s); refusing" % e
-    try:
-        verdict = request_tool_approval("loop_start", reason, rule_key=rule_key)
-    except Exception as e:
-        return False, "approval gate raised (%s); refusing" % e
-    if not isinstance(verdict, dict):
-        return False, "approval gate returned an unrecognised verdict; refusing"
-    approved = verdict.get("approved") or verdict.get("allow") or verdict.get("decision") == "allow"
-    if approved:
-        return True, "approved"
-    return False, (verdict.get("reason") or verdict.get("message") or "not approved")
+    # Interactive surface: __init__'s pre_tool_call hook already escalated
+    # this call with the same rule key, and Hermes dispatches the handler only
+    # after the gate approves. No private import and no second prompt here.
+    return True, "approved by Hermes's pre_tool_call gate (rule key %s)" % key
 
 
 def _require_approved_command(repo_path, command, purpose):
@@ -1116,7 +1116,8 @@ def _run_verify(loop):
         return None, "no verify_cmd configured for this loop", 0.0
     # A cron/headless run has no human to approve anything. Only a command the
     # user already approved (recorded at loop_start) may run here.
-    if not loop.get("command_approved"):
+    if (not loop.get("command_approved")
+            and not _has_grant(_rule_key_for(loop["repo_path"], verify_cmd))):
         can, why = _cron_tick_can_verify()
         if not can:
             return None, (
@@ -1330,7 +1331,8 @@ def loop_tick(args, **kwargs):
             if loop.get("goal_cmd"):
                 # Same gate as verify_cmd: a goal command is a shell command and
                 # must be approved once per (repo, command).
-                if not loop.get("goal_cmd_approved"):
+                if (not loop.get("goal_cmd_approved")
+                        and not _has_grant(_rule_key_for(loop["repo_path"], loop["goal_cmd"]))):
                     # A blocked goal is a CONFIGURATION error, not a test
                     # failure: retrying cannot fix it. Stop now and say why,
                     # instead of burning the whole attempt budget.
@@ -2665,108 +2667,35 @@ def _create_autofix_card(loop, output, sig, attempts):
 
 
 def _create_approval_card(loop, command, purpose, surface):
-    """Ask a human to approve a loop command via a kanban card.
+    """Dispatch a PLAIN notification that a command needs approval.
 
-    This is the delivery target for approval prompts when no gateway platform
-    is connected: the card lands on the board the user already checks for
-    stalled loops, and answering it records a standing approval in
-    ``command_allowlist`` -- the same persistence ``/loop_approve`` uses.
-
-    The card is explicit that approving is a STANDING grant, not a one-off.
+    Deliberately not a goal card and not assigned: a worker must never be in
+    a position to approve the command it is about to run. The card is a
+    delivery target only -- it points at the user-typed ``/loop_approve``
+    command, which is the single route to a standing grant. Comments on the
+    card grant nothing.
     """
     key = _rule_key_for(loop["repo_path"], command)
-    # The card id is only known after creation, so the body carries a
-    # placeholder that is filled in once the card exists.
+    one_line = re.sub(r"\s+", " ", command).strip()[:80] or "(empty command)"
     body = (
         "LoopRunner loop %s needs approval to run a command that no human could "
-        "be asked about (a %s run).\n\n"
+        "answer (a %s run). Nothing has been approved yet.\n\n"
         "Repository: %s\n"
         "Command (%s): %s\n"
         "Rule key: %s\n\n"
-        "**Approving is a standing grant.** It allows this command to run "
-        "unattended in this repository on every loop tick, including cron. "
-        "It is scoped to this exact command in this exact repository.\n\n"
-        "How to decide:\n"
-        "1. Check the command is what you expect for this repository.\n"
-        "2. Check the current verdict without running anything:\n"
-        "     hermes approvals test -- %s\n"
-        "3. Then either approve or deny.\n\n"
-        "How to approve:\n"
-        "  hermes kanban comment @CARD@ approve\n"
-        "or call the loop_approve tool:\n"
-        "  loop_approve(repo_path=%s, command=%s)\n\n"
-        "How to deny:\n"
-        "  hermes kanban comment @CARD@ deny\n"
-        "A denial blocks the command for this loop; the loop will not retry it "
-        "until you approve.\n\n"
-        "The card can also be answered from chat with /loop_approve."
+        "To approve, type this in an interactive Hermes chat:\n"
+        "  /loop_approve %s %s\n\n"
+        "That stores a standing grant in the plugin's own approval store, "
+        "scoped to this exact repository and command. The next loop tick "
+        "picks it up. Comments on this card do NOT grant approval.\n\n"
+        "To see what is waiting: /loop_pending"
         % (loop["id"], surface, loop["repo_path"], purpose, command, key,
-           command, loop["repo_path"], command)
+           loop["repo_path"], command)
     )
-    card_id, raw = _kanban_create(
-        "Approve loop command: %s" % command[:60],
+    return _kanban_create(
+        "LoopRunner approval needed: %s" % one_line,
         body,
-        assignee=loop.get("assignee"),
-        goal=True,
-        goal_max_turns=loop.get("goal_max_turns", 20),
-        skills=["looprunner-pattern"],
     )
-    if card_id and "@CARD@" in body:
-        try:
-            _kanban(["edit", card_id, "--body", body.replace("@CARD@", card_id)])
-        except Exception:
-            pass
-    return card_id, raw
-
-
-def _card_decision(card_id):
-    """Read an approval decision recorded as a card comment.
-
-    Returns ``"approve"``, ``"deny"`` or ``None``. Only an explicit,
-    case-insensitive ``approve``/``deny`` at the start of a comment counts --
-    anything else is ignored so a discussion on the card cannot silently grant
-    a standing approval.
-    """
-    if not card_id:
-        return None
-    try:
-        rc, out = _kanban(["show", card_id, "--json"])
-    except Exception:
-        return None
-    if rc != 0 or not out.strip():
-        return None
-    try:
-        data = json.loads(out)
-    except Exception:
-        return None
-    comments = (data.get("comments") or data.get("events") or [])
-    if isinstance(comments, dict):
-        comments = comments.get("items") or []
-    for c in comments:
-        text = ""
-        if isinstance(c, dict):
-            text = c.get("body") or c.get("text") or c.get("content") or ""
-        elif isinstance(c, str):
-            text = c
-        text = str(text).strip().lower()
-        if text.startswith("approve"):
-            return "approve"
-        if text.startswith("deny"):
-            return "deny"
-    return None
-
-
-def _record_approval(repo_path, command):
-    """Persist an approved rule key to ``command_allowlist``."""
-    key = _rule_key_for(repo_path, command)
-    try:
-        from tools.approval import load_permanent_allowlist, save_permanent_allowlist
-        current = set(load_permanent_allowlist())
-        current.add(key)
-        save_permanent_allowlist(current)
-        return True, key
-    except Exception as e:
-        return False, "%s (add %s to command_allowlist by hand)" % (e, key)
 
 
 def _ensure_retry_cron(loop, state):
@@ -2999,12 +2928,12 @@ def _plugin_settings():
 
 
 def loop_approve(args, **kwargs):
-    """Approve a loop command out of band, from chat.
+    """Record the standing grant requested by the HUMAN-TYPED /loop_approve.
 
-    Records the command's rule key in ``command_allowlist`` so cron and other
-    unattended runs may execute it. This is the explicit, operator-initiated
-    route: it only ever adds an entry the user asked for, and it reports the
-    exact rule key so the decision is auditable.
+    This function is deliberately NOT registered as a model tool: the only
+    caller is the slash-command handler in __init__.py. Grants live in the
+    plugin's own approval store, never in Hermes' ``command_allowlist``, so a
+    prompt-injected model cannot approve and launch its own shell command.
     """
     repo = (args.get("repo_path") or "").strip()
     command = (args.get("command") or "").strip()
@@ -3012,39 +2941,35 @@ def loop_approve(args, **kwargs):
     if not repo or not command:
         return json.dumps({
             "error": "repo_path and command are required",
-            "usage": "loop_approve(repo_path=..., command=..., purpose='verify'|'goal')",
+            "usage": "/loop_approve <repo-path> <command...>",
         })
     resolved, err = _resolve_repo(repo)
     if err or not resolved:
         return _err(err or "could not resolve the repository path")
 
     key = _rule_key_for(resolved, command)
-    try:
-        from tools.approval import load_permanent_allowlist, save_permanent_allowlist
-    except Exception as e:
+    with _LoopLock(name="approvals"):
+        grants = _load_grants()
+        grants[key] = {
+            "repo_path": resolved,
+            "command": command,
+            "purpose": purpose,
+            "approved_at": _now(),
+            "source": "user-typed /loop_approve",
+        }
+        err = _save_grants(grants)
+    if err is not True:
         return json.dumps({
             "approved": False, "rule_key": key,
-            "error": "approval allowlist unavailable (%s); add the key to "
-                     "command_allowlist in config.yaml by hand" % e,
-            "rule_key_to_add": key,
-        })
-    try:
-        current = set(load_permanent_allowlist())
-        current.add(key)
-        save_permanent_allowlist(current)
-    except Exception as e:
-        return json.dumps({
-            "approved": False, "rule_key": key,
-            "error": "could not persist the allowlist (%s)" % e,
-            "rule_key_to_add": key,
+            "error": "could not persist the approval store (%s)" % err,
         })
     return json.dumps({
         "approved": True, "rule_key": key, "repo_path": resolved,
         "command": command, "purpose": purpose,
         "message": (
             "Approved `%s` for %s. Unattended runs may now execute it. "
-            "Remove the entry from command_allowlist in config.yaml to "
-            "withdraw the approval." % (command, resolved)
+            "Delete its entry from the plugin's approvals.json to withdraw "
+            "the grant." % (command, resolved)
         ),
     })
 
@@ -3063,8 +2988,11 @@ def loop_pending(args, **kwargs):
             cmd = (loop.get(key) or "").strip()
             if not cmd:
                 continue
-            approved = bool(loop.get("command_approved" if purpose == "verify"
-                                     else "goal_cmd_approved"))
+            approved = (
+                _has_grant(_rule_key_for(loop["repo_path"], cmd))
+                or bool(loop.get("command_approved" if purpose == "verify"
+                                 else "goal_cmd_approved"))
+            )
             rows.append({
                 "loop_id": loop["id"], "purpose": purpose, "command": cmd,
                 "approved": approved, "rule_key": _rule_key_for(loop["repo_path"], cmd),
@@ -3074,9 +3002,10 @@ def loop_pending(args, **kwargs):
         "pending": [r for r in rows if not r["approved"]],
         "approved": [r for r in rows if r["approved"]],
         "how_to_approve": (
-            "Call loop_approve(repo_path=..., command=...), or add the rule_key "
-            "to command_allowlist in config.yaml, or run loop_start from an "
-            "interactive session and answer the prompt with [a]lways."
+            "In an interactive Hermes chat, type `/loop_approve <repo-path> "
+            "<command>`. Only a user-typed command can grant approval; the "
+            "grant is stored in the plugin's own approval store, not in "
+            "Hermes' command_allowlist."
         ),
     })
 
@@ -3146,7 +3075,7 @@ def loop_scan_issues(args, **kwargs):
                 "   REPRODUCED / STEPS / OBSERVED / EXPECTED / ROOT CAUSE "
                 "(file:line) / SUGGESTED FIX.\n"
                 "5. Create the follow-up fix card: call kanban_create (or run "
-                "`hermes kanban create`) with title \"Fix issue #%s: %s\", the "
+                "`hermes kanban create`) with title \"Fix issue #%s\", the "
                 "findings as the body, --parent set to THIS card, and --goal. "
                 "Tell the fix card to apply the change and open a PR with "
                 "loop_commit.\n"
@@ -3155,10 +3084,10 @@ def loop_scan_issues(args, **kwargs):
                 % (repo_path, num,
                    _fence("ISSUE TITLE", title),
                    _fence("ISSUE BODY", body),
-                   url, _UNTRUSTED_NOTE, num, title)
+                   url, _UNTRUSTED_NOTE, num)
             )
             card_id, raw = _kanban_create(
-                "Reproduce issue #%s: %s" % (num, title[:80]),
+                "Reproduce issue #%s" % num,
                 card_body,
                 assignee=loop.get("assignee"),
                 goal=True,

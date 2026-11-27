@@ -37,7 +37,6 @@ when retrying is pointless:
 | `loop_security_card` | Hand the heavy security scan to a goal-mode card |
 | `loop_checkpoint` | Snapshot the current stage to a branch + patch |
 | `loop_detect` | Inspect a repo and propose a verify command |
-| `loop_approve` | Approve a loop command out of band, so unattended runs may execute it |
 | `loop_pending` | List loop commands still waiting for approval, with their rule keys |
 | `loop_pause` / `loop_resume` / `loop_stop` | Control the loop and its cron |
 
@@ -95,48 +94,30 @@ waiting would only delay the same refusal.
 
 ### How to approve
 
-**1. Interactively** — start the loop from an interactive session and answer the prompt
-with `[a]lways`. The approval is remembered per (repository, command), so cron ticks then
-run it unattended.
+**1. Interactively** — start the loop from an interactive session and answer the
+`pre_tool_call` approval prompt. It names the repository and the exact command; `[a]lways`
+lets Hermes remember the rule key so cron ticks run unattended.
 
-**2. From chat** — `/loop_approve <repo-path> <command...>`, or the `loop_approve` tool.
-`loop_pending` lists what is waiting, with rule keys.
+**2. From chat (user-typed only)** — `/loop_approve <repo-path> <command...>` stores a
+standing grant in the plugin's own approval store. It is a slash command, **not a model
+tool**: a prompt-injected model cannot call it. `/loop_pending` lists what is waiting.
 
-**3. From the card** — when a loop cannot reach a human it dispatches an **approval card**
-to the kanban board, so there is somewhere to answer it:
-
-```
-Task: Approve loop command: .venv/Scripts/python.exe -m pytest tests/ -q
-
-Approving is a standing grant. It allows this command to run unattended in this
-repository on every loop tick, including cron.
-
-  hermes kanban comment <card> approve
-  hermes kanban comment <card> deny
-```
-
-The next tick reads the decision before refusing, so the loop unblocks on its own. Only a
-comment starting with `approve` or `deny` counts — discussion on the card cannot silently
-grant a standing approval.
-
-**4. Check a verdict without running anything:**
-
-```
-hermes approvals test -- <command>
-```
+**3. From the card** — when no human can answer, the loop dispatches a plain notification
+card pointing at `/loop_approve`. It has no goal and no assignee, and comments on it never
+grant approval. The next tick picks up a grant made with `/loop_approve`.
 
 ### Configuration
 
 ```yaml
-command_allowlist:
-  - looprunner:<repo-hash>:<command-hash>   # a standing approval
-
 approvals:
   mode: smart          # smart | manual | off
   cron_mode: deny      # deny | approve — what cron does when no human can answer
   single_query_mode: deny
   unattended_mode: deny
 ```
+
+Grants made with `/loop_approve` live in `plugin-data/looprunner/approvals.json`, not in
+Hermes' `command_allowlist`. Delete an entry there to withdraw one.
 
 `approvals.mode: off` is equivalent to `--yolo` and bypasses every approval check.
 

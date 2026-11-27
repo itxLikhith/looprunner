@@ -36,6 +36,26 @@ def _on_pre_tool_call(tool_name, args, task_id, **kwargs):
             return verdict
     except Exception as e:
         logger.debug("pre_tool_call guard failed: %s", e)
+    # Escalate any call that supplies loop commands BEFORE dispatch. Hermes
+    # prompts, applies the surface's approval mode, fails closed with no
+    # human, and only then dispatches the tool handler. The plugin has no
+    # approval API and no model-callable grant tool of its own.
+    try:
+        verdict = tools.escalate_tool_call(tool_name, args or {})
+        if verdict:
+            return verdict
+    except Exception as e:
+        # Hermes only fails closed when a directive exists. If escalation
+        # itself breaks, veto the loop command rather than letting the
+        # handler treat "no directive" as an approval.
+        logger.debug("pre_tool_call command escalation failed: %s", e)
+        if tool_name == "loop_start" or any(
+                (args or {}).get(k) for k in ("verify_cmd", "goal_cmd")):
+            return {
+                "action": "block",
+                "message": ("LoopRunner approval gate failed; refusing to start "
+                            "or run an unapproved loop command."),
+            }
     try:
         return tools.escalate_loop_command(tool_name, args or {})
     except Exception as e:
@@ -113,7 +133,6 @@ def register(ctx):
         "loop_revert": _wrap("loop_revert"),
         "loop_watch": _wrap("loop_watch"),
         "loop_scan_issues": _wrap("loop_scan_issues"),
-        "loop_approve": _wrap("loop_approve"),
         "loop_pending": _wrap("loop_pending"),
         "loop_security": _wrap("loop_security"),
         "loop_security_card": _wrap("loop_security_card"),
@@ -136,7 +155,6 @@ def register(ctx):
         "loop_revert": schemas.LOOP_REVERT,
         "loop_watch": schemas.LOOP_WATCH,
         "loop_scan_issues": schemas.LOOP_SCAN_ISSUES,
-        "loop_approve": schemas.LOOP_APPROVE,
         "loop_pending": schemas.LOOP_PENDING,
         "loop_security": schemas.LOOP_SECURITY,
         "loop_security_card": schemas.LOOP_SECURITY_CARD,
@@ -234,4 +252,4 @@ def register(ctx):
     except Exception as e:
         logger.warning("Could not register bundled skill: %s", e)
 
-    logger.info("LoopRunner plugin loaded (20 tools, 3 hooks)")
+    logger.info("LoopRunner plugin loaded (19 tools, 3 hooks)")
