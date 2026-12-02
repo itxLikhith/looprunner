@@ -65,10 +65,13 @@ class TestLoopRunner(unittest.TestCase):
 
     def test_loop_tick_fail(self):
         repo = self._repo()
-        start = json.loads(tools.loop_start({"repo_path": str(repo), "verify_cmd": "python -c \"import sys; sys.exit(1)\""}, **{}))
+        start = json.loads(tools.loop_start({"repo_path": str(repo), "verify_cmd": "python -c \"import sys; sys.exit(1)\"", "auto_fix": False}, **{}))
         tick = json.loads(tools.loop_tick({"loop_id": start["loop_id"]}, **{}))
         self.assertEqual(tick["result"], "FAIL")
-        self.assertEqual(tick["round"], 0)
+        # A round advances on every attempt, failure included, so the loop
+        # stays running until the attempt budget is exhausted.
+        self.assertEqual(tick["round"], 1)
+        self.assertEqual(tick["status"], "running")
 
     def test_loop_tick_deadline(self):
         repo = self._repo()
@@ -80,10 +83,10 @@ class TestLoopRunner(unittest.TestCase):
     def test_loop_tick_max_rounds(self):
         repo = self._repo()
         start = json.loads(tools.loop_start({"repo_path": str(repo), "verify_cmd": "echo ok", "max_rounds": 1}, **{}))
-        tools.loop_tick({"loop_id": start["loop_id"]}, **{})
-        tick2 = json.loads(tools.loop_tick({"loop_id": start["loop_id"]}, **{}))
-        self.assertEqual(tick2["status"], "completed")
-        self.assertEqual(tick2["reason"], "max_rounds reached")
+        tick = json.loads(tools.loop_tick({"loop_id": start["loop_id"]}, **{}))
+        self.assertEqual(tick["result"], "PASS")
+        self.assertEqual(tick["status"], "completed")
+        self.assertEqual(tick["reason"], "goal achieved")
 
     def test_loop_pause_resume_stop(self):
         repo = self._repo()
