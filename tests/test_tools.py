@@ -19,9 +19,12 @@ class TestLoopRunner(unittest.TestCase):
         tools._STATE_DIR.mkdir(parents=True, exist_ok=True)
         self._real_cron_create = tools._cron_create
         tools._cron_create = lambda argv, timeout=30: (None, "disabled in tests")
+        self._real_approve = tools._approve_command
+        tools._approve_command = lambda repo, command, purpose: (True, "tests approve")
 
     def tearDown(self):
         tools._cron_create = self._real_cron_create
+        tools._approve_command = self._real_approve
 
     def _repo(self):
         r = self.tmp / "repo"
@@ -224,6 +227,48 @@ class TestApprovalGate(unittest.TestCase):
             "verify_timeout": 30,
         })
         self.assertTrue(passed, output)
+
+    def test_unapproved_command_refused_when_not_escalated(self):
+        # No grant, no cron, and the hook never escalated: must refuse.
+        tools._ESCALATED_KEYS.set(frozenset())
+        tools._ctx = None
+        ok, detail = tools._approve_command(str(self.repo), "unseen cmd", "verify")
+        self.assertFalse(ok)
+        self.assertIn("not the command shown", detail.lower())
+
+    def test_only_the_escalated_command_is_accepted(self):
+        tools._ctx = None
+        tools.escalate_tool_call("loop_start", {
+            "repo_path": str(self.repo), "verify_cmd": "shown cmd",
+        })
+        # The escalated command is approved...
+        ok, detail = tools._approve_command(str(self.repo), "shown cmd", "verify")
+        self.assertTrue(ok, detail)
+        self.assertIn("pre_tool_call", detail)
+        # ...but a different one is refused, even though the user approved once.
+        ok2, detail2 = tools._approve_command(str(self.repo), "other cmd", "verify")
+        self.assertFalse(ok2)
+        self.assertIn("not the command shown", detail2.lower())
+
+    def test_config_command_is_approved_and_detection_variant_is_not(self):
+        # Config says `echo CONFIG`; the hook escalates that. A differently
+        # auto-detected command must NOT be treated as approved.
+        class _Ctx:
+            def get_config(self, key, default=None):
+                return {"verify_cmd": "echo CONFIG"}.get(key, default)
+
+            def current_cron_execution(self):
+                return None
+        tools._ctx = _Ctx()
+        verdict = tools.escalate_tool_call("loop_start", {
+            "repo_path": str(self.repo),
+        })
+        self.assertIn("echo CONFIG", verdict["message"])
+        ok, detail = tools._approve_command(str(self.repo), "echo CONFIG", "verify")
+        self.assertTrue(ok, detail)
+        ok2, detail2 = tools._approve_command(
+            str(self.repo), "python -m pytest --detected", "verify")
+        self.assertFalse(ok2)
 
 
 if __name__ == "__main__":

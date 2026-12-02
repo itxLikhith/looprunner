@@ -18,6 +18,7 @@ Design notes
   cannot interleave and corrupt state.
 """
 
+import contextvars
 import hashlib
 import json
 import os
@@ -31,6 +32,13 @@ from pathlib import Path
 
 # Module-level ctx reference (set by __init__ at registration)
 _ctx = None
+
+# Rule keys the pre_tool_call hook escalated for the CURRENT tool call. Core
+# dispatches the handler only after the human gate passes, so a key present
+# here means "exactly this repo+command was shown and approved". The handler
+# accepts only those commands; anything the hook did not escalate is refused.
+_ESCALATED_KEYS = contextvars.ContextVar("looprunner_escalated_keys",
+                                         default=frozenset())
 
 STATE_VERSION = 2
 
@@ -513,6 +521,11 @@ def _minimal_env(extra=None):
             env[k] = v
     env.setdefault("PYTHONIOENCODING", "utf-8")
     env.setdefault("PYTHONUTF8", "1")
+    # Pin the child to the CURRENT profile's hermes home. get_hermes_home()
+    # honours active profile config; bare os.environ holds the launch
+    # profile's home, so a cron/kanban child would otherwise manage jobs in
+    # the wrong profile while the loop's state lives under get_hermes_home().
+    env["HERMES_HOME"] = str(_hermes_home())
     if extra:
         env.update({k: str(v) for k, v in extra.items() if v})
     return env
@@ -577,12 +590,8 @@ def _cron_allowed():
     gate entirely, and a cron tick could then schedule more crons. So: when we
     are inside a cron run, refuse unless the operator has explicitly allowed it.
     """
-    try:
-        from cron.execution_identity import current_cron_execution
-        if current_cron_execution() is None:
-            return True, "not a cron run"
-    except Exception:
-        return True, "cron identity unavailable"
+    if not _in_cron():
+        return True, "not a cron run"
     try:
         from hermes_cli.config import load_config_readonly
         cron_cfg = (load_config_readonly() or {}).get("cron") or {}
@@ -633,6 +642,7 @@ def _cron_action(cron_id, action):
         proc = subprocess.run(
             [_hermes_bin(), "cron", action, cron_id],
             capture_output=True, text=True, timeout=15,
+            env=_minimal_env(),
         )
         return proc.returncode == 0
     except Exception:
@@ -656,7 +666,7 @@ def loop_start(args, **kwargs):
             "loop_detect(repo_path=...) to check it." % path_err
         )
 
-    cfg = kwargs.get("config") or {}
+    cfg = _loop_config(args, kwargs)
     verify_cmd = (args.get("verify_cmd") or cfg.get("verify_cmd") or "").strip()
     detected = []
     detected_note = ""
@@ -990,12 +1000,9 @@ def escalate_tool_call(tool_name, args):
     explicit = any(str(args.get(f) or "").strip() for f in ("verify_cmd", "goal_cmd"))
     if tool_name != "loop_start" and not explicit:
         return None
-    # The handler's config is injected by the registration wrapper AFTER the
-    # hook runs, so read the same settings from ctx here. Without this the
-    # human is prompted for a different command than the one that executes.
-    cfg = dict(_plugin_settings()) if _ctx is not None else {}
-    if isinstance(args.get("config"), dict):
-        cfg.update(args["config"])
+    # Same single source the handler now reads, so the prompt shows exactly
+    # the command that executes.
+    cfg = _loop_config(args, None)
     repo_arg = (args.get("repo_path") or "").strip()
     pairs = []
     for purpose, field in (("verify", "verify_cmd"), ("goal", "goal_cmd")):
@@ -1019,6 +1026,8 @@ def escalate_tool_call(tool_name, args):
         hashlib.sha256(os.path.abspath(repo).encode("utf-8")).hexdigest()[:16],
         hashlib.sha256(combined.encode("utf-8")).hexdigest()[:16],
     )
+    # Record the exact per-command keys the handler is allowed to accept.
+    _ESCALATED_KEYS.set(frozenset(_rule_key_for(repo, cmd) for _, cmd in pairs))
     lines = ["LoopRunner wants to run these commands in %s:" % repo]
     lines += ["  %s: %s" % (purpose, cmd) for purpose, cmd in pairs]
     shard_total = int(args.get("shard_total") or cfg.get("shard_total") or 1)
@@ -1091,10 +1100,19 @@ def _approve_command(repo_path, command, purpose):
                        "(comments on it do not grant approval)." % card_id)
         return False, detail
 
-    # Interactive surface: __init__'s pre_tool_call hook already escalated
-    # this call with the same rule key, and Hermes dispatches the handler only
-    # after the gate approves. No private import and no second prompt here.
-    return True, "approved by Hermes's pre_tool_call gate (rule key %s)" % key
+    # Interactive surface: only permit a command that the pre_tool_call hook
+    # escalated THIS call. Recompute the rule key and compare, so an
+    # auto-detected-or-otherwise different command (e.g. from the repo's own
+    # CI files) is never treated as covered by an approval for another one.
+    if key in _ESCALATED_KEYS.get():
+        _ESCALATED_KEYS.set(_ESCALATED_KEYS.get() - {key})  # one-shot
+        return True, "approved by Hermes's pre_tool_call gate (rule key %s)" % key
+    return False, (
+        "refusing `%s` in %s: it is NOT the command shown in the approval "
+        "prompt (the hook escalated a different command for this call). "
+        "Re-run loop_start with an explicit verify_cmd / goal_cmd that "
+        "matches." % (command, repo_path)
+    )
 
 
 def _require_approved_command(repo_path, command, purpose):
@@ -2481,6 +2499,7 @@ def _cron_delete(cron_id):
         proc = subprocess.run(
             [_hermes_bin(), "cron", "remove", cron_id],
             capture_output=True, text=True, timeout=15,
+            env=_minimal_env(),
         )
         return proc.returncode == 0
     except Exception:
@@ -2738,7 +2757,7 @@ def loop_watch(args, **kwargs):
     if not Path(repo_path).exists():
         return _err("repo_path does not exist: %s" % repo_path)
 
-    cfg = kwargs.get("config") or {}
+    cfg = _loop_config(args, kwargs)
     interval = int(args.get("interval_minutes") or cfg.get("interval_minutes") or 60)
     assignee = (args.get("assignee") or cfg.get("assignee") or "").strip() or None
     goal = (args.get("goal") or "triage incoming issues").strip()
@@ -2905,6 +2924,23 @@ _PLUGIN_SETTING_KEYS = (
     "strict_git_guard", "assignee", "goal_max_turns", "shard_index",
     "shard_total", "default_profile", "issue_author_allowlist",
 )
+
+
+def _loop_config(args=None, kwargs=None):
+    """This plugin's effective settings, from ONE source.
+
+    The registration wrapper injects the config under ``args["config"]``; a
+    direct handler call may carry it in ``kwargs``. ``_plugin_settings()``
+    reads the same namespace from ``ctx``. Merging all three keeps the hook
+    and the handler in agreement, so the approval prompt shows exactly the
+    command that executes instead of a config command being ignored and a
+    different one auto-detected.
+    """
+    cfg = dict(_plugin_settings())
+    for src in (kwargs, args):
+        if isinstance(src, dict) and isinstance(src.get("config"), dict):
+            cfg.update(src["config"])
+    return cfg
 
 
 def _plugin_settings():
